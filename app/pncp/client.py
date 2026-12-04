@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 
 import requests
 
+from app.core.observability import registrar_evento
 from app.pncp.parser import (
     RegistroPNCPInvalidoError,
     normalizar_licitacao,
@@ -144,10 +145,14 @@ def buscar_pagina(
 
             espera = 2 ** tentativa
 
-            print(
-                f"Falha transitória de comunicação com o PNCP. "
-                f"Tentativa {tentativa}/{MAX_TENTATIVAS}. "
-                f"Aguardando {espera:.2f}s..."
+            registrar_evento(
+                logger,
+                "pncp_retry",
+                uf=parametros.get("uf"),
+                tentativa=tentativa,
+                max_tentativas=MAX_TENTATIVAS,
+                espera_segundos=espera,
+                tipo_erro="conexao_ou_timeout",
             )
 
             _aguardar_com_prazo(espera, prazo_final)
@@ -177,9 +182,15 @@ def buscar_pagina(
                 f"resposta HTTP {resposta.status_code} transitória"
             )
 
-        print(
-            f"PNCP {motivo}. Tentativa {tentativa}/{MAX_TENTATIVAS}. "
-            f"Aguardando {espera:.2f}s..."
+        registrar_evento(
+            logger,
+            "pncp_retry",
+            uf=parametros.get("uf"),
+            tentativa=tentativa,
+            max_tentativas=MAX_TENTATIVAS,
+            espera_segundos=espera,
+            status_http=resposta.status_code,
+            motivo=motivo,
         )
 
         if tentativa == MAX_TENTATIVAS:
@@ -339,9 +350,15 @@ def buscar_licitacoes(
         if ao_consultar_pagina is not None:
             ao_consultar_pagina(pagina, recebidos_nesta_pagina)
 
-        print(
-            f"PNCP: página {pagina}/{total_paginas} "
-            f"- {recebidos_nesta_pagina} registros"
+        registrar_evento(
+            logger,
+            "pncp_pagina_processada",
+            uf=estado,
+            pagina=pagina,
+            total_paginas=total_paginas,
+            registros_recebidos=recebidos_nesta_pagina,
+            registros_validos=len(pagina_normalizada),
+            registros_invalidos=recebidos_nesta_pagina - len(pagina_normalizada),
         )
 
         if pagina >= total_paginas:

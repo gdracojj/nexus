@@ -1,5 +1,8 @@
+import logging
 import time
+from typing import Any
 
+from app.core.observability import registrar_evento
 from app.services.licitacao_service import sincronizar_licitacoes
 
 
@@ -11,22 +14,28 @@ UFS_BRASIL = (
 )
 
 INTERVALO_ENTRE_UFS = 5.0
+logger = logging.getLogger(__name__)
 
 
-def sincronizar_todas_ufs() -> dict:
+def sincronizar_todas_ufs() -> dict[str, Any]:
+    """Sincroniza as 27 UFs e registra métricas operacionais por UF.
+
+    Uma falha individual é registrada e não interrompe as demais coletas.
+
+    Returns:
+        Resumo agregado das UFs concluídas e com falha.
     """
-    Executa a sincronização das 27 UFs em sequência.
 
-    Uma falha individual não interrompe as demais coletas.
-    """
-
-    resultados = []
+    inicio_nacional = time.monotonic()
+    resultados: list[dict[str, Any]] = []
 
     for indice, uf in enumerate(UFS_BRASIL):
-        print(f"\nIniciando coleta da UF {uf}...")
+        inicio = time.monotonic()
+        registrar_evento(logger, "coleta_uf_iniciada", uf=uf)
 
         try:
             quantidade = sincronizar_licitacoes(uf)
+            duracao = round(time.monotonic() - inicio, 3)
 
             resultados.append({
                 "uf": uf,
@@ -35,12 +44,17 @@ def sincronizar_todas_ufs() -> dict:
                 "erro": None,
             })
 
-            print(
-                f"Coleta de {uf} concluída: "
-                f"{quantidade} registros."
+            registrar_evento(
+                logger,
+                "coleta_uf_concluida",
+                uf=uf,
+                status="concluida",
+                registros_processados=quantidade,
+                duracao_segundos=duracao,
             )
 
         except Exception as erro:
+            duracao = round(time.monotonic() - inicio, 3)
             resultados.append({
                 "uf": uf,
                 "status": "falhou",
@@ -48,9 +62,13 @@ def sincronizar_todas_ufs() -> dict:
                 "erro": type(erro).__name__,
             })
 
-            print(
-                f"Falha na coleta de {uf}: "
-                f"{type(erro).__name__}."
+            registrar_evento(
+                logger,
+                "coleta_uf_falhou",
+                uf=uf,
+                status="falhou",
+                tipo_erro=type(erro).__name__,
+                duracao_segundos=duracao,
             )
 
         # Aguarda antes de iniciar a próxima UF.
@@ -72,10 +90,13 @@ def sincronizar_todas_ufs() -> dict:
         for resultado in resultados
     )
 
-    return {
+    resumo = {
         "total_ufs": len(UFS_BRASIL),
         "ufs_concluidas": concluidas,
         "ufs_com_falha": falhas,
         "total_registros_processados": total_registros,
+        "duracao_segundos": round(time.monotonic() - inicio_nacional, 3),
         "resultados": resultados,
     }
+    registrar_evento(logger, "coleta_nacional_finalizada", **resumo)
+    return resumo
