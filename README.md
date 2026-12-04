@@ -597,6 +597,32 @@ python -m alembic current
 python -m uvicorn app.main:app --reload
 ```
 
+### Deploy local com Docker Compose
+
+O Compose inicia PostgreSQL e a API, espera o banco ficar saudável e mantém os
+dados do banco em um volume nomeado. O serviço HTTP é publicado em `127.0.0.1`
+por padrão; para acesso remoto, use um proxy TLS e implemente autenticação antes
+de abrir a aplicação a usuários externos.
+
+```bash
+cp .env.example .env
+# Edite .env e substitua POSTGRES_PASSWORD por uma senha forte.
+docker compose up --build -d
+docker compose run --rm app python -m alembic upgrade head
+curl --fail http://127.0.0.1:8000/health/ready
+```
+
+Os endpoints `/health/live` e `/health/ready` distinguem processo ativo de
+serviço pronto com conexão ao PostgreSQL. A aplicação não aplica migrations
+automaticamente na inicialização; execute o comando Alembic explicitamente
+durante o deploy. O volume Docker não substitui backup externo e testado.
+
+Para parar sem apagar o volume:
+
+```bash
+docker compose down
+```
+
 ### 7. Executar uma coleta
 
 Em outro terminal:
