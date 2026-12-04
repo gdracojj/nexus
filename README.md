@@ -617,6 +617,26 @@ serviço pronto com conexão ao PostgreSQL. A aplicação não aplica migrations
 automaticamente na inicialização; execute o comando Alembic explicitamente
 durante o deploy. O volume Docker não substitui backup externo e testado.
 
+#### Backup e restauração
+
+Grave backups fora do diretório do repositório, em armazenamento protegido e
+incluído na política de retenção da operação:
+
+```bash
+./scripts/backup_postgres.sh .env.docker /caminho/seguro/nexus-backups
+```
+
+Para restaurar, o script mostra o banco alvo e exige a confirmação digitada
+`RESTAURAR <nome-do-banco>`, pois a operação substitui objetos existentes:
+
+```bash
+./scripts/restore_postgres.sh .env.docker /caminho/seguro/nexus-backups/nexus-AAAAMMDDTHHMMSSZ.dump
+```
+
+Faça um teste periódico de restauração em um banco isolado. Um arquivo de
+backup só conta como recuperável depois que a restauração e a verificação da
+versão Alembic e de uma consulta da API forem concluídas.
+
 Para parar sem apagar o volume:
 
 ```bash
