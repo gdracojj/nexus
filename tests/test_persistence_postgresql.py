@@ -7,7 +7,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event, func, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.database import models  # noqa: F401
@@ -88,6 +88,25 @@ def registro(payload_objeto="Compra de material"):
     from app.pncp.parser import registro_para_persistencia
 
     return registro_para_persistencia(payload)
+
+
+def test_resumo_de_registros_invalidos_limita_amostras_sem_perder_total() -> None:
+    """Limita o diagnóstico armazenado sem subcontar rejeições.
+
+    Returns:
+        None.
+    """
+    falhas = [
+        {"pagina": 1, "posicao": indice, "motivo": "campo ausente"}
+        for indice in range(1, 53)
+    ]
+
+    resumo = repositorio._adicionar_falhas_de_registro({}, falhas)
+    invalidos = resumo["registros_invalidos"]
+
+    assert invalidos["total"] == 52
+    assert len(invalidos["amostras"]) == 50
+    assert invalidos["amostras_omitidas"] == 2
 
 
 def test_upsert_e_idempotente_e_atualiza_payload_quando_muda(banco_postgres):
@@ -193,6 +212,56 @@ def test_persistencia_por_pagina_preserva_checkpoint_e_retomada(banco_postgres):
             execucao.registros_processados,
         ) == ("concluida", 2, 3, 2)
         assert sessao.scalar(select(func.count()).select_from(models.Licitacao)) == 2
+
+
+def test_checkpoint_persiste_validos_e_rejeicoes_na_mesma_transacao(
+    banco_postgres: Engine,
+) -> None:
+    """Confirma que rejeições não impedem a página válida de avançar.
+
+    Args:
+        banco_postgres: Banco PostgreSQL isolado para o teste de integração.
+
+    Returns:
+        None.
+    """
+    parametros = {"uf": "RS", "dataInicial": "20261028"}
+    execucao_id = repositorio.iniciar_execucao(parametros)
+    falhas = [{
+        "pagina": 1,
+        "posicao": 2,
+        "motivo": "campo 'numeroCompra' deve ser um texto não vazio.",
+    }]
+
+    repositorio.persistir_pagina_execucao(
+        execucao_id,
+        1,
+        [registro()],
+        registros_recebidos=2,
+        falhas=falhas,
+    )
+
+    with sessionmaker(bind=banco_postgres)() as sessao:
+        execucao = sessao.get(models.SyncExecucao, execucao_id)
+        assert execucao.paginas_consultadas == 1
+        assert execucao.registros_recebidos == 2
+        assert execucao.registros_processados == 1
+        assert execucao.registros_com_erro == 1
+        assert execucao.resumo_falhas == {
+            "registros_invalidos": {
+                "total": 1,
+                "amostras": falhas,
+                "amostras_omitidas": 0,
+            }
+        }
+        assert sessao.scalar(select(models.Licitacao.id)) is not None
+
+    repositorio.concluir_execucao_incremental(execucao_id)
+    with sessionmaker(bind=banco_postgres)() as sessao:
+        execucao = sessao.get(models.SyncExecucao, execucao_id)
+        assert execucao.status == "concluida"
+        assert execucao.registros_com_erro == 1
+        assert execucao.resumo_falhas["registros_invalidos"]["total"] == 1
 
 
 def test_erro_apos_pagina_gravada_fica_parcial_e_consulta_expoe_status(

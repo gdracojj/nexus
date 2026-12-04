@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
@@ -13,6 +14,7 @@ from app.pncp.client import URL_PNCP
 ENDPOINT_PNCP = URL_PNCP
 CHAVE_LOCK_COLETA_PNCP = int.from_bytes(b"NEXUSPNC", "big", signed=True)
 TAMANHO_LOTE_UPSERT = 250
+LIMITE_AMOSTRAS_REGISTROS_INVALIDOS = 50
 
 
 class ColetaPNCPJaEmAndamentoError(RuntimeError):
@@ -97,6 +99,17 @@ def obter_execucao_incompleta(parametros: dict) -> dict | None:
 
 
 def retomar_execucao(execucao_id: int) -> None:
+    """Retoma uma execução e preserva os avisos de dados já confirmados.
+
+    Args:
+        execucao_id: Identificador da execução a retomar.
+
+    Raises:
+        ValueError: Se a execução não existir ou não puder ser retomada.
+
+    Returns:
+        None.
+    """
     from app.database.models import SyncExecucao
 
     with obter_session_factory()() as sessao:
@@ -107,8 +120,20 @@ def retomar_execucao(execucao_id: int) -> None:
             raise ValueError("A execução PNCP não pode ser retomada.")
         execucao.status = "executando"
         execucao.finalizada_em = None
-        execucao.registros_com_erro = 0
-        execucao.resumo_falhas = None
+        resumo = execucao.resumo_falhas or {}
+        invalidos = (
+            resumo.get("registros_invalidos")
+            if isinstance(resumo, dict)
+            else None
+        )
+        if invalidos:
+            # Mantém o diagnóstico dos registros rejeitados, mas descarta a
+            # falha operacional transitória da tentativa anterior.
+            execucao.registros_com_erro = invalidos["total"]
+            execucao.resumo_falhas = {"registros_invalidos": invalidos}
+        else:
+            execucao.registros_com_erro = 0
+            execucao.resumo_falhas = None
         sessao.commit()
 
 
@@ -270,13 +295,58 @@ def concluir_execucao(
             raise
 
 
+def _adicionar_falhas_de_registro(
+    resumo: dict[str, Any],
+    falhas: list[dict[str, int | str]],
+) -> dict[str, Any]:
+    """Acumula ocorrências e limita amostras para manter o resumo compacto.
+
+    Args:
+        resumo: Resumo de falhas já associado à execução.
+        falhas: Rejeições da página atual, sem o payload de origem.
+
+    Returns:
+        Resumo atualizado com total exato e no máximo 50 amostras.
+    """
+    invalidos = resumo.get("registros_invalidos")
+    if invalidos is None:
+        invalidos = {"total": 0, "amostras": [], "amostras_omitidas": 0}
+
+    # O total é exato, mas o JSONB mantém só amostras limitadas para evitar
+    # crescimento sem limite em páginas com muitos registros malformados.
+    for falha in falhas:
+        invalidos["total"] += 1
+        if len(invalidos["amostras"]) < LIMITE_AMOSTRAS_REGISTROS_INVALIDOS:
+            invalidos["amostras"].append(falha)
+        else:
+            invalidos["amostras_omitidas"] += 1
+    resumo["registros_invalidos"] = invalidos
+    return resumo
+
+
 def persistir_pagina_execucao(
     execucao_id: int,
     pagina: int,
-    registros: list[dict],
+    registros: list[dict[str, Any]],
     registros_recebidos: int,
+    falhas: list[dict[str, int | str]] | None = None,
 ) -> int:
-    """Confirma um lote de página e seu checkpoint na mesma transação."""
+    """Confirma registros válidos, rejeições e checkpoint em uma transação.
+
+    Args:
+        execucao_id: Execução que está recebendo a página.
+        pagina: Número sequencial da página recebida.
+        registros: Registros válidos já normalizados.
+        registros_recebidos: Quantidade bruta de registros recebidos do PNCP.
+        falhas: Metadados sanitizados dos registros rejeitados, se houver.
+
+    Returns:
+        Total de licitações únicas tocadas pela execução.
+
+    Raises:
+        ValueError: Se a execução não existir ou a página estiver fora de ordem.
+        SQLAlchemyError: Se uma operação de banco falhar; a transação é revertida.
+    """
     from sqlalchemy import func, select
 
     from app.database.models import Licitacao, SyncExecucao
@@ -298,7 +368,14 @@ def persistir_pagina_execucao(
                     Licitacao.ultima_execucao_id == execucao_id
                 )
             )
-            execucao.registros_com_erro = 0
+            if falhas:
+                resumo = _adicionar_falhas_de_registro(
+                    execucao.resumo_falhas or {},
+                    falhas,
+                )
+                invalidos = resumo["registros_invalidos"]
+                execucao.resumo_falhas = resumo
+                execucao.registros_com_erro = invalidos["total"]
             sessao.commit()
             return execucao.registros_processados
         except Exception:
@@ -307,6 +384,17 @@ def persistir_pagina_execucao(
 
 
 def concluir_execucao_incremental(execucao_id: int) -> int:
+    """Marca uma execução incremental como concluída sem apagar avisos.
+
+    Args:
+        execucao_id: Identificador da execução finalizada.
+
+    Returns:
+        Quantidade de registros únicos processados.
+
+    Raises:
+        ValueError: Se a execução não existir.
+    """
     from app.database.models import SyncExecucao
 
     with obter_session_factory()() as sessao:
@@ -315,8 +403,18 @@ def concluir_execucao_incremental(execucao_id: int) -> int:
             raise ValueError("Execução PNCP não encontrada.")
         execucao.status = "concluida"
         execucao.finalizada_em = datetime.now(timezone.utc)
-        execucao.registros_com_erro = 0
-        execucao.resumo_falhas = None
+        resumo = execucao.resumo_falhas or {}
+        invalidos = (
+            resumo.get("registros_invalidos")
+            if isinstance(resumo, dict)
+            else None
+        )
+        if invalidos:
+            execucao.registros_com_erro = invalidos["total"]
+            execucao.resumo_falhas = {"registros_invalidos": invalidos}
+        else:
+            execucao.registros_com_erro = 0
+            execucao.resumo_falhas = None
         sessao.commit()
         return execucao.registros_processados
 
@@ -328,6 +426,18 @@ def falhar_execucao(
     erros: int = 1,
     paginas_consultadas: int = 0,
 ) -> None:
+    """Registra falha operacional sem perder avisos de registros rejeitados.
+
+    Args:
+        execucao_id: Execução que falhou.
+        erro: Exceção que encerrou a tentativa.
+        recebidos: Registros recebidos antes de qualquer checkpoint.
+        erros: Quantidade de falhas operacionais desta tentativa.
+        paginas_consultadas: Páginas concluídas antes de registrar a falha.
+
+    Returns:
+        None.
+    """
     from app.database.models import SyncExecucao
 
     with obter_session_factory()() as sessao:
@@ -343,9 +453,22 @@ def falhar_execucao(
             if not tem_checkpoint:
                 execucao.registros_recebidos = recebidos
                 execucao.registros_processados = 0
-            execucao.registros_com_erro = erros
-            # Apenas o tipo é salvo para evitar persistir URLs, payloads ou DSNs de erro.
-            execucao.resumo_falhas = {"tipo": type(erro).__name__}
+            resumo = execucao.resumo_falhas or {}
+            invalidos = (
+                resumo.get("registros_invalidos")
+                if isinstance(resumo, dict)
+                else None
+            )
+            if invalidos:
+                execucao.registros_com_erro = invalidos["total"] + erros
+                execucao.resumo_falhas = {
+                    "registros_invalidos": invalidos,
+                    # Apenas o tipo é salvo para não persistir URLs, payloads ou DSNs.
+                    "falha_operacional": {"tipo": type(erro).__name__},
+                }
+            else:
+                execucao.registros_com_erro = erros
+                execucao.resumo_falhas = {"tipo": type(erro).__name__}
             sessao.commit()
 
 
@@ -422,6 +545,8 @@ def consultar_licitacoes(
                 ),
                 "paginas_consultadas": ultima_execucao.paginas_consultadas,
                 "registros_processados": ultima_execucao.registros_processados,
+                "registros_com_erro": ultima_execucao.registros_com_erro,
+                "resumo_falhas": ultima_execucao.resumo_falhas,
             }
             if ultima_execucao
             else None
