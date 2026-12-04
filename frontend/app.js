@@ -46,6 +46,7 @@ const estado=()=>{
       S.syncRun?.status==='parcial'?'A última sincronização ficou parcial. Os resultados disponíveis podem estar incompletos.':
       S.syncRun?.status==='executando'?'Há uma sincronização em andamento. Os resultados disponíveis podem estar incompletos.':
       S.syncRun?.status==='falhou'?'A última sincronização falhou. Os dados podem estar desatualizados.':
+      (S.syncRun?.resumo_falhas?.registros_invalidos?.total||0)>0?`A última coleta terminou com ${S.syncRun.resumo_falhas.registros_invalidos.total} registros inválidos; os demais registros foram salvos.`:
       S.sync?'Não há oportunidades vigentes na base coletada.':'A base ainda não tem licitações coletadas. Execute a sincronização com o PNCP.';
     return h('div',{class:'empty'},mensagem);
   }
@@ -56,7 +57,8 @@ const aviso=()=>{
   const faixa=S.total?`Exibindo ${inicio}–${fim} de ${S.total} licitações. `:'Nenhuma licitação corresponde à consulta. ';
   const status=S.syncRun?.status==='parcial'?`Última coleta parcial: ${S.syncRun.paginas_consultadas} páginas confirmadas; os resultados podem estar incompletos. `:
     S.syncRun?.status==='executando'?`Coleta em andamento: ${S.syncRun.paginas_consultadas} páginas confirmadas até agora. `:
-    S.syncRun?.status==='falhou'?'A última tentativa de coleta falhou. Os dados podem estar desatualizados. ':'';
+    S.syncRun?.status==='falhou'?'A última tentativa de coleta falhou. Os dados podem estar desatualizados. ':
+    (S.syncRun?.resumo_falhas?.registros_invalidos?.total||0)>0?`Coleta concluída com ${S.syncRun.resumo_falhas.registros_invalidos.total} registros inválidos; os demais foram persistidos. `:'';
   return h('div',{class:'muted notice-line'},`${faixa}Base coletada pelo NEXUS, não todas as contratações do PNCP. `,status,S.sync?`Última sincronização: ${dataCompleta(new Date(S.sync))}.`:'Última sincronização não informada.');
 };
 const paginacao=()=>S.totalPages>1&&h('div',{class:'pg','aria-label':'Paginação das licitações'},

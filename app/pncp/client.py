@@ -1,5 +1,6 @@
-
+import logging
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -22,6 +23,8 @@ MAX_PAGINAS_CONSULTA_SP = 160
 PRAZO_TOTAL_CONSULTA_SEGUNDOS = 300.0
 TIMEOUT_REQUISICAO_SEGUNDOS = 30.0
 CODIGOS_HTTP_REPETIVEIS = frozenset({408, 429, 500, 502, 503, 504})
+logger = logging.getLogger(__name__)
+FalhaRegistro = dict[str, int | str]
 
 
 class LimitePaginacaoPNCPError(requests.exceptions.RequestException):
@@ -34,7 +37,19 @@ def _limite_paginas_consulta(estado: str) -> int:
     return MAX_PAGINAS_CONSULTA
 
 
-def parametros_consulta(estado: str, agora: datetime | None = None) -> dict:
+def parametros_consulta(
+    estado: str,
+    agora: datetime | None = None,
+) -> dict[str, str | int]:
+    """Cria os parâmetros da janela de consulta de uma UF.
+
+    Args:
+        estado: Sigla da unidade federativa.
+        agora: Instante usado como início da janela; usa o relógio local se omitido.
+
+    Returns:
+        Parâmetros aceitos pelo endpoint de contratações do PNCP.
+    """
     hoje = agora or datetime.now()
     return {
         "dataInicial": hoje.strftime("%Y%m%d"),
@@ -179,12 +194,36 @@ def buscar_pagina(
 def buscar_licitacoes(
     estado: str,
     incluir_payload: bool = False,
-    parametros_base=None,
-    ao_receber_registros=None,
-    ao_consultar_pagina=None,
-    ao_processar_pagina=None,
+    parametros_base: dict[str, str | int] | None = None,
+    ao_receber_registros: Callable[[int], None] | None = None,
+    ao_consultar_pagina: Callable[[int, int], None] | None = None,
+    ao_processar_pagina: Callable[[int, int, list[dict], int], None] | None = None,
+    ao_registro_invalido: Callable[[FalhaRegistro], None] | None = None,
     pagina_inicial: int = 1,
-):
+) -> list[dict]:
+    """Busca e normaliza as páginas de oportunidades de uma UF.
+
+    Registros inválidos interrompem consultas comuns. Na ingestão persistida,
+    um callback de rejeição permite avançar válidos e checkpoint em conjunto.
+
+    Args:
+        estado: Sigla da unidade federativa.
+        incluir_payload: Inclui os campos persistidos e o payload original.
+        parametros_base: Parâmetros comuns a todas as páginas.
+        ao_receber_registros: Callback com a quantidade recebida por página.
+        ao_consultar_pagina: Callback com página e quantidade recebida.
+        ao_processar_pagina: Callback que persiste cada página antes de avançar.
+        ao_registro_invalido: Callback que audita registros rejeitados na ingestão.
+        pagina_inicial: Primeira página consultada.
+
+    Returns:
+        Registros normalizados quando não há callback de processamento.
+
+    Raises:
+        ValueError: Se a página inicial for inválida.
+        requests.exceptions.RequestException: Se a resposta ou o registro
+            forem inválidos.
+    """
     prazo_final = time.monotonic() + PRAZO_TOTAL_CONSULTA_SEGUNDOS
     limite_paginas = _limite_paginas_consulta(estado)
 
@@ -256,6 +295,27 @@ def buscar_licitacoes(
                 else:
                     pagina_normalizada.append(normalizar_licitacao(licitacao))
             except RegistroPNCPInvalidoError as erro:
+                if (
+                    incluir_payload
+                    and ao_processar_pagina is not None
+                    and ao_registro_invalido is not None
+                ):
+                    # Na ingestão persistida, rejeita só o registro ruim para
+                    # que os válidos e o checkpoint da página possam avançar juntos.
+                    falha = {
+                        "pagina": pagina,
+                        "posicao": indice,
+                        "motivo": str(erro)[:200],
+                    }
+                    logger.warning(
+                        "Registro PNCP rejeitado; página=%s posição=%s motivo=%s",
+                        pagina,
+                        indice,
+                        falha["motivo"],
+                    )
+                    ao_registro_invalido(falha)
+                    continue
+
                 falha = requests.exceptions.RequestException(
                     f"PNCP retornou registro inválido na página {pagina}, "
                     f"posição {indice}: {erro}"

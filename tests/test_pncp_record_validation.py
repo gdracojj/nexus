@@ -64,13 +64,23 @@ def test_registro_malformado_rejeita_lote_com_indice_sem_expor_payload(
     assert "DADO INTERNO DE TESTE" not in str(erro.value)
 
 
-def test_registro_malformado_registra_falha_da_coleta(monkeypatch):
+def test_ingestao_persiste_validos_e_audita_registro_malformado(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mantém o checkpoint útil sem ocultar o registro rejeitado.
+
+    Args:
+        monkeypatch: Ferramenta pytest para isolar serviço e repository.
+
+    Returns:
+        None.
+    """
     from contextlib import nullcontext
 
     from app.repositories import licitacao_repository
     from app.services import licitacao_service
 
-    falhas_registradas = []
+    paginas_persistidas = []
     monkeypatch.setattr(
         licitacao_repository,
         "lock_coleta_pncp",
@@ -87,25 +97,61 @@ def test_registro_malformado_registra_falha_da_coleta(monkeypatch):
         "registros_da_coleta_recente",
         lambda _parametros, _janela: None,
     )
+    def salvar_pagina(
+        _execucao: int,
+        pagina: int,
+        registros: list[dict],
+        recebidos: int,
+        **kwargs: object,
+    ) -> None:
+        """Captura os argumentos que devem ser confirmados atomicamente.
+
+        Args:
+            _execucao: Identificador da execução simulada.
+            pagina: Página processada.
+            registros: Registros válidos enviados ao repository.
+            recebidos: Total bruto retornado pela API.
+            kwargs: Metadados de falha fornecidos pelo serviço.
+
+        Returns:
+            None.
+        """
+        paginas_persistidas.append(
+            (pagina, registros, recebidos, kwargs.get("falhas", []))
+        )
+
     monkeypatch.setattr(
         licitacao_repository,
-        "falhar_execucao",
-        lambda *args: falhas_registradas.append(args),
+        "persistir_pagina_execucao",
+        salvar_pagina,
     )
+    monkeypatch.setattr(
+        licitacao_repository,
+        "concluir_execucao_incremental",
+        lambda _execucao: 1,
+    )
+    registro_bom = registro_valido()
+    registro_bom["numeroControlePNCP"] = "12345678000199-1-000001/2026"
+    registro_ruim = {"objetoCompra": "DADO INTERNO DE TESTE"}
     monkeypatch.setattr(
         client,
         "buscar_pagina",
         lambda _url, _parametros, **_kwargs: {
-            "data": [{"numeroCompra": "DADO INTERNO DE TESTE"}],
+            "data": [registro_bom, registro_ruim],
             "totalPaginas": 1,
         },
     )
 
-    with pytest.raises(requests.exceptions.RequestException) as erro:
-        licitacao_service.sincronizar_licitacoes("RJ")
-
-    assert "posição 1" in str(erro.value)
-    assert "DADO INTERNO DE TESTE" not in str(erro.value)
-    assert len(falhas_registradas) == 1
-    assert falhas_registradas[0][0] == 1
-    assert falhas_registradas[0][2:] == (1, 1)
+    assert licitacao_service.sincronizar_licitacoes("RJ") == 1
+    assert len(paginas_persistidas) == 1
+    pagina, registros, recebidos, falhas = paginas_persistidas[0]
+    assert pagina == 1
+    assert len(registros) == 1
+    assert registros[0]["numero_controle_pncp"] == registro_bom["numeroControlePNCP"]
+    assert recebidos == 2
+    assert falhas == [{
+        "pagina": 1,
+        "posicao": 2,
+        "motivo": "campo 'numeroCompra' deve ser um texto não vazio.",
+    }]
+    assert "DADO INTERNO DE TESTE" not in str(falhas)

@@ -22,7 +22,19 @@ def consultar_licitacoes(
 
 
 def sincronizar_licitacoes(estado: str) -> int:
-    """Coleta o PNCP e persiste os resultados fora do caminho HTTP de leitura."""
+    """Coleta uma UF e persiste cada página com seus avisos de validação.
+
+    Args:
+        estado: Sigla da unidade federativa a sincronizar.
+
+    Returns:
+        Quantidade de licitações únicas processadas.
+
+    Raises:
+        requests.exceptions.RequestException: Se a consulta ao PNCP falhar.
+        SQLAlchemyError: Se a persistência do checkpoint ou dos registros falhar.
+        RuntimeError: Se outra coleta mantiver o advisory lock.
+    """
     from app.repositories import licitacao_repository as repositorio
 
     parametros = parametros_consulta(estado)
@@ -44,13 +56,45 @@ def sincronizar_licitacoes(estado: str) -> int:
             execucao_id = repositorio.iniciar_execucao(parametros)
             pagina_inicial = 1
 
-        def persistir_pagina(pagina, _total_paginas, registros, recebidos):
+        falhas_pagina: list[dict[str, int | str]] = []
+
+        def registrar_registro_invalido(falha: dict[str, int | str]) -> None:
+            """Acumula rejeições até confirmar a página atual.
+
+            Args:
+                falha: Metadados sanitizados do registro inválido.
+
+            Returns:
+                None.
+            """
+            falhas_pagina.append(falha)
+
+        def persistir_pagina(
+            pagina: int,
+            _total_paginas: int,
+            registros: list[dict],
+            recebidos: int,
+        ) -> None:
+            """Persiste página e checkpoint antes de limpar rejeições locais.
+
+            Args:
+                pagina: Número da página recebida.
+                _total_paginas: Total informado pelo PNCP.
+                registros: Registros válidos normalizados.
+                recebidos: Quantidade bruta recebida do PNCP.
+
+            Returns:
+                None.
+            """
+            falhas = list(falhas_pagina)
             repositorio.persistir_pagina_execucao(
                 execucao_id,
                 pagina,
                 registros,
                 recebidos,
+                **({"falhas": falhas} if falhas else {}),
             )
+            falhas_pagina.clear()
 
         try:
             buscar_licitacoes(
@@ -58,6 +102,7 @@ def sincronizar_licitacoes(estado: str) -> int:
                 incluir_payload=True,
                 parametros_base=parametros,
                 ao_processar_pagina=persistir_pagina,
+                ao_registro_invalido=registrar_registro_invalido,
                 pagina_inicial=pagina_inicial,
             )
             registros_processados = repositorio.concluir_execucao_incremental(
