@@ -1,10 +1,53 @@
 import requests
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from app import main
 from app.pncp import client as pncp_client
 from app.repositories import licitacao_repository
 from app.services import licitacao_service
+
+
+def test_health_live_confirma_processo_http():
+    """Expõe sinal simples para monitorar a vida do processo.
+
+    Returns:
+        None.
+    """
+    with TestClient(main.app) as cliente:
+        resposta = cliente.get("/health/live")
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"status": "ok"}
+
+
+def test_health_ready_retorna_indisponivel_quando_banco_falha(monkeypatch):
+    """Evita sinalizar prontidão quando o PostgreSQL não responde.
+
+    Args:
+        monkeypatch: Fixture para substituir a conexão do banco.
+
+    Returns:
+        None.
+    """
+    class ConexaoFalha:
+        def __enter__(self):
+            raise OperationalError("SELECT 1", {}, RuntimeError("offline"))
+
+        def __exit__(self, *_args):
+            return False
+
+    class EngineFalha:
+        def connect(self):
+            return ConexaoFalha()
+
+    monkeypatch.setattr("app.database.connection.obter_engine", lambda: EngineFalha())
+
+    with TestClient(main.app) as cliente:
+        resposta = cliente.get("/health/ready")
+
+    assert resposta.status_code == 503
+    assert resposta.json() == {"status": "indisponivel"}
 
 
 def test_get_licitacoes_retorna_contrato_json_e_filtros_normalizados(monkeypatch):

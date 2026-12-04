@@ -1,7 +1,7 @@
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.core.ufs import UFS_BRASIL
@@ -26,6 +26,41 @@ CONTENT_SECURITY_POLICY = (
     "img-src 'self'; "
     "connect-src 'self'"
 )
+
+
+@app.get("/health/live", include_in_schema=False)
+def health_live() -> dict[str, str]:
+    """Confirma que o processo HTTP está respondendo.
+
+    Returns:
+        Estado de vida do processo.
+    """
+    return {"status": "ok"}
+
+
+@app.get("/health/ready", include_in_schema=False)
+def health_ready(response: Response) -> dict[str, str]:
+    """Confirma que a aplicação pode atender consultas persistidas.
+
+    Args:
+        response: Resposta HTTP cujo status reflete a disponibilidade do banco.
+
+    Returns:
+        Estado de prontidão do serviço.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.database.connection import obter_engine
+
+    try:
+        with obter_engine().connect() as conexao:
+            conexao.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        logger.exception("Health check de prontidão falhou no banco de dados.")
+        response.status_code = 503
+        return {"status": "indisponivel"}
+    return {"status": "ok"}
 
 
 @app.middleware("http")
