@@ -3,7 +3,7 @@
 Data da análise: 2026-12-04  
 Escopo da revisão inicial: repositório de aplicação, testes, migrations, CI e documentação. Na auditoria inicial, nenhum arquivo de código foi alterado. Os comentários sobre algoritmos explicam o motivo e o limite observado de cada abordagem.
 
-**Atualização posterior:** NX-001 foi implementado e validado. Após NX-005, a suíte completa passou (121 testes) com fixture PostgreSQL isolado, e `alembic check` não detectou operações pendentes. Os 3 testes ASGI do rate limiter também passaram isoladamente. A conexão PostgreSQL funciona fora do sandbox; dentro dele, o socket local é bloqueado.
+**Atualização posterior:** NX-001, NX-004 e NX-005 foram implementados. Após NX-004, a suíte completa passou (122 testes) com fixture PostgreSQL isolado, e `alembic check` não detectou operações pendentes. A checagem de markup e os 3 testes do rate limiter passaram. A conexão PostgreSQL funciona fora do sandbox; dentro dele, o socket local é bloqueado.
 
 ## 1. Resumo executivo
 
@@ -15,9 +15,8 @@ Os riscos técnicos mais relevantes encontrados são:
 
 1. **NX-002 — limitação de origem:** checkpoint por página não é snapshot. Mudanças no conjunto PNCP entre tentativas podem deslocar offsets; o endpoint consultado não documenta cursor/snapshot.
 2. **NX-003 — risco futuro de escala:** faltam índices para UF, prazo e busca textual, mas no banco medido (2.619 linhas) as consultas ficaram abaixo de 11 ms; não há justificativa atual para criar índices.
-3. **NX-004 — HTML:** a declaração do favicon de 32 px está sem a tag `<link>`.
-4. **NX-001 e NX-005 resolvidos:** quarentena de registros inválidos validada e testes do rate limiter adicionados.
-5. As primeiras verificações dentro do sandbox não conseguiam abrir o socket local; fora dele, a suíte e `alembic check` passaram.
+3. **NX-001, NX-004 e NX-005 resolvidos:** quarentena de registros, favicon como elemento `<link>` e testes do rate limiter.
+4. As primeiras verificações dentro do sandbox não conseguiam abrir o socket local; fora dele, a suíte e `alembic check` passaram.
 
 Severidades representam risco técnico no escopo atual; não implicam exploração ou impacto já observado em produção. Autenticação/autorização e gestão de atas são pendências de produto já reconhecidas, não bugs desta auditoria.
 
@@ -28,7 +27,7 @@ Severidades representam risco técnico no escopo atual; não implicam exploraç�
 | NX-001 | Alta | Ingestão / qualidade de dados | `app/pncp/client.py:290-325`; `app/services/licitacao_service.py:57-88`; `app/repositories/licitacao_repository.py:295-380` | **Resolvido:** a ingestão aceita registros válidos da página e audita registros rejeitados com o checkpoint. | O registro inválido deixa de bloquear páginas posteriores. O checkpoint e os avisos são confirmados atomicamente. | Implementado com amostras limitadas, sanitizadas e expostas pela API/UI; suíte completa e teste PostgreSQL passaram. |
 | NX-002 | Média | Ingestão / consistência de paginação | `app/services/licitacao_service.py:30-34,56-62`; `app/pncp/client.py:201-215,287-292`; `README.md:241-262` | O checkpoint guarda a página. Se o conjunto mudar entre tentativas, um offset pode passar a apontar para registros diferentes. O [manual do PNCP](https://www.gov.br/pncp/pt-br/pncp/manuais/ManualPNCPAPIConsultasVerso1.0.pdf/%40%40download/file#page=25) descreve paginação numerada; não foi identificado cursor/snapshot para esse endpoint. | Pode haver registros omitidos ou repetidos quando a fonte muda durante a coleta. UPSERT evita duplicidade no banco, mas não garante completude. | Não reiniciar toda a UF indiscriminadamente: o prazo total da consulta é limitado e o PNCP pode responder lentamente. Reavaliar se a fonte oferecer cursor/snapshot; até lá, manter a limitação explícita e planejar reconciliação periódica adequada à janela de dados. |
 | NX-003 | Baixa | Banco / desempenho em escala | `app/database/models.py:20-51`; `app/repositories/licitacao_repository.py:489-520` | Não há índices secundários para UF, prazo ou descrição; a busca usa `ILIKE` com curinga. `EXPLAIN ANALYZE` no banco atual (2.619 linhas) mostrou varreduras sequenciais, mas execução abaixo de 11 ms. | Sem impacto de desempenho relevante no volume observado. O custo pode crescer com o volume da tabela. | Não adicionar índices sem evidência de latência no volume atual. Medir novamente com crescimento e criar migration para os índices que o plano e o workload justificarem. |
-| NX-004 | Baixa | Frontend / HTML | `frontend/index.html:11` | A linha `rel="icon" ...` não está dentro de uma tag `<link>`, ao contrário das linhas de favicon vizinhas. | O navegador exibe esse fragmento como texto no documento e não registra o favicon de 32 px declarado nessa linha. | Corrigir para um elemento `<link rel="icon" ...>` e incluir validação HTML no CI. |
+| NX-004 | Baixa | Frontend / HTML | `frontend/index.html:11`; `tests/test_frontend_markup.py` | **Resolvido:** a declaração de favicon de 32 px agora é um elemento `<link>` válido. | O navegador reconhece o favicon declarado e não renderiza o fragmento como texto. | Implementado e coberto por parser HTML da biblioteca padrão; 1 teste focado passou. |
 | NX-005 | Média | Testes / segurança | `tests/test_rate_limit.py`; `app/core/rate_limit.py:63-106` | **Resolvido:** testes ASGI cobrem token bucket, resposta `429`, cabeçalhos, escopo `/api/` e a cadeia de proxies confiáveis. | Regressões nos controles exercitados agora falham no teste dedicado. | Implementado; 3 testes focados passaram. |
 
 ## 3. Detalhamento dos achados Críticos e Altos
@@ -68,6 +67,8 @@ Comandos foram executados no ambiente `.venv` disponível no workspace, em 2026-
 | `./.venv/bin/python -m pytest -q tests/test_api_route.py` | Permaneceu sem saída por 30 segundos e foi interrompido (exit 130). Falha/causa não determinada. |
 | Suíte completa fora do sandbox (`pytest.main(["-q"])`, `NEXUS_TEST_DATABASE_URL` apontada ao banco local) | Passou: 118 testes. O fixture criou e removeu schemas aleatórios isolados. |
 | Suíte completa após NX-005, fora do sandbox, com o mesmo fixture isolado | Passou: 121 testes. |
+| Suíte completa após NX-004, fora do sandbox, com o mesmo fixture isolado | Passou: 122 testes. |
+| `pytest -q tests/test_frontend_markup.py` | Passou: 1 teste. |
 | `pytest -q tests/test_rate_limit.py` | Passou: 3 testes focados. |
 | `pytest -q tests/test_persistence_postgresql.py::test_checkpoint_persiste_validos_e_rejeicoes_na_mesma_transacao` fora do sandbox | Passou: 1 teste. |
 | `./.venv/bin/python -m pip check` | Passou: `No broken requirements found.` |
@@ -150,7 +151,7 @@ As dependências listadas nos dois requirements estão fixadas por versão e `pi
 1. **NX-001 resolvido (PR #23):** quarentena sanitizada e checkpoint atômico, cobertos por testes PostgreSQL.
 2. **NX-002 em aberto por limitação da fonte:** manter a limitação documentada; reavaliar se PNCP fornecer cursor/snapshot ou estratégia de reconciliação que caiba no prazo operacional.
 3. **NX-003 sem correção agora:** reavaliar índices quando volume e latência crescerem; os planos medidos no banco atual não justificam migration.
-4. **NX-005 resolvido:** testes ASGI do rate limiter adicionados.
-5. **NX-004 — próximo PR:** corrigir a declaração de favicon e incluir validação HTML.
+4. **NX-005 resolvido (PR #24):** testes ASGI do rate limiter adicionados.
+5. **NX-004 resolvido:** favicon corrigido e markup coberto por teste.
 6. **Qualidade operacional:** manter o teste completo e o `alembic check` na CI; executar `pip-audit` quando a ferramenta estiver disponível e adicionar logs estruturados para coleta.
 
