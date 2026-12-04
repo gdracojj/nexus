@@ -3,7 +3,7 @@
 Data da análise: 2026-12-04  
 Escopo da revisão inicial: repositório de aplicação, testes, migrations, CI e documentação. Na auditoria inicial, nenhum arquivo de código foi alterado. Os comentários sobre algoritmos explicam o motivo e o limite observado de cada abordagem.
 
-**Atualização posterior:** NX-001 foi implementado após a revisão inicial. A suíte completa passou (118 testes) quando executada fora do sandbox com o fixture PostgreSQL isolado; o teste de checkpoint/quarentena também passou. `alembic check` no banco local não detectou operações pendentes. O socket local foi bloqueado dentro do sandbox, mas aceitou conexão fora dele.
+**Atualização posterior:** NX-001 foi implementado e validado. Após NX-005, a suíte completa passou (121 testes) com fixture PostgreSQL isolado, e `alembic check` não detectou operações pendentes. Os 3 testes ASGI do rate limiter também passaram isoladamente. A conexão PostgreSQL funciona fora do sandbox; dentro dele, o socket local é bloqueado.
 
 ## 1. Resumo executivo
 
@@ -13,11 +13,11 @@ Não confirmei injeção SQL, XSS por `innerHTML`, exposição direta de mensage
 
 Os riscos técnicos mais relevantes encontrados são:
 
-1. **NX-001 implementado:** agora os registros válidos e checkpoint avançam juntos, com rejeições registradas; a validação transacional em PostgreSQL continua pendente.
-2. A retomada por página depende de paginação externa estável. Se os resultados do PNCP mudarem antes de uma página confirmada, o offset pode deslocar registros e deixar lacunas; a chave única evita duplicatas no banco, mas não recupera registros pulados.
-3. Não há índices explícitos para UF, prazo ou pesquisa textual. `ILIKE` contém-curinga e ordenação/paginação podem exigir varredura e ordenação de tabela conforme o volume crescer.
-4. O teste completo não terminou no ambiente local: ficou sem saída por mais de um minuto e precisou ser interrompido. `alembic check` também não conseguiu conectar a PostgreSQL.
-5. Há uma linha de favicon malformada no HTML, apresentada como texto em vez de elemento `<link>`.
+1. **NX-002 — limitação de origem:** checkpoint por página não é snapshot. Mudanças no conjunto PNCP entre tentativas podem deslocar offsets; o endpoint consultado não documenta cursor/snapshot.
+2. **NX-003 — risco futuro de escala:** faltam índices para UF, prazo e busca textual, mas no banco medido (2.619 linhas) as consultas ficaram abaixo de 11 ms; não há justificativa atual para criar índices.
+3. **NX-004 — HTML:** a declaração do favicon de 32 px está sem a tag `<link>`.
+4. **NX-001 e NX-005 resolvidos:** quarentena de registros inválidos validada e testes do rate limiter adicionados.
+5. As primeiras verificações dentro do sandbox não conseguiam abrir o socket local; fora dele, a suíte e `alembic check` passaram.
 
 Severidades representam risco técnico no escopo atual; não implicam exploração ou impacto já observado em produção. Autenticação/autorização e gestão de atas são pendências de produto já reconhecidas, não bugs desta auditoria.
 
@@ -26,14 +26,14 @@ Severidades representam risco técnico no escopo atual; não implicam exploraç�
 | ID | Severidade | Categoria | Arquivo:linha | Descrição | Impacto | Como corrigir |
 |---|---|---|---|---|---|---|
 | NX-001 | Alta | Ingestão / qualidade de dados | `app/pncp/client.py:290-325`; `app/services/licitacao_service.py:57-88`; `app/repositories/licitacao_repository.py:295-380` | **Resolvido:** a ingestão aceita registros válidos da página e audita registros rejeitados com o checkpoint. | O registro inválido deixa de bloquear páginas posteriores. O checkpoint e os avisos são confirmados atomicamente. | Implementado com amostras limitadas, sanitizadas e expostas pela API/UI; suíte completa e teste PostgreSQL passaram. |
-| NX-002 | Média | Ingestão / consistência de paginação | `app/services/licitacao_service.py:30-34,56-62`; `app/pncp/client.py:201-215,287-292`; `README.md:241-262` | O checkpoint guarda apenas a página. Ao retomar, consulta o mesmo número de página via paginação do PNCP; se o conjunto mudou entre execuções, os offsets podem representar registros diferentes. | Pode haver registros pulados ou revistos; UPSERT evita duplicatas por chave, mas não garante completude de um conjunto externo mutável. | Se a API oferecer cursor/snapshot, persistir esse token. Caso contrário, documentar a consistência eventual e fazer reconciliação completa (releitura desde a primeira página ou janela sobreposta com deduplicação), acompanhada de métricas de cobertura. |
-| NX-003 | Média | Banco / desempenho | `app/database/models.py:20-51`; `app/repositories/licitacao_repository.py:366-398` | A migration/modelagem declara a chave única, mas não índices de UF, `data_encerramento_proposta` ou descrição. A pesquisa aplica `icontains` (`ILIKE` com curinga) e a consulta ordena por prazo/numero. | Em tabelas grandes, filtros, contagens e páginas podem fazer varreduras e ordenações completas; `LIMIT/OFFSET` ainda aumenta o trabalho em páginas profundas. | Medir planos com `EXPLAIN (ANALYZE, BUFFERS)` em volume representativo; avaliar índices B-tree compostos para os filtros/ordenação e índice trigram para busca substring, via migration. Considerar paginação por cursor se o caso de uso precisar percorrer páginas profundas. |
+| NX-002 | Média | Ingestão / consistência de paginação | `app/services/licitacao_service.py:30-34,56-62`; `app/pncp/client.py:201-215,287-292`; `README.md:241-262` | O checkpoint guarda a página. Se o conjunto mudar entre tentativas, um offset pode passar a apontar para registros diferentes. O [manual do PNCP](https://www.gov.br/pncp/pt-br/pncp/manuais/ManualPNCPAPIConsultasVerso1.0.pdf/%40%40download/file#page=25) descreve paginação numerada; não foi identificado cursor/snapshot para esse endpoint. | Pode haver registros omitidos ou repetidos quando a fonte muda durante a coleta. UPSERT evita duplicidade no banco, mas não garante completude. | Não reiniciar toda a UF indiscriminadamente: o prazo total da consulta é limitado e o PNCP pode responder lentamente. Reavaliar se a fonte oferecer cursor/snapshot; até lá, manter a limitação explícita e planejar reconciliação periódica adequada à janela de dados. |
+| NX-003 | Baixa | Banco / desempenho em escala | `app/database/models.py:20-51`; `app/repositories/licitacao_repository.py:489-520` | Não há índices secundários para UF, prazo ou descrição; a busca usa `ILIKE` com curinga. `EXPLAIN ANALYZE` no banco atual (2.619 linhas) mostrou varreduras sequenciais, mas execução abaixo de 11 ms. | Sem impacto de desempenho relevante no volume observado. O custo pode crescer com o volume da tabela. | Não adicionar índices sem evidência de latência no volume atual. Medir novamente com crescimento e criar migration para os índices que o plano e o workload justificarem. |
 | NX-004 | Baixa | Frontend / HTML | `frontend/index.html:11` | A linha `rel="icon" ...` não está dentro de uma tag `<link>`, ao contrário das linhas de favicon vizinhas. | O navegador exibe esse fragmento como texto no documento e não registra o favicon de 32 px declarado nessa linha. | Corrigir para um elemento `<link rel="icon" ...>` e incluir validação HTML no CI. |
-| NX-005 | Média | Testes / segurança | `tests/test_security_headers.py:17-33`; `app/core/rate_limit.py:63-106` | Há testes dedicados aos headers/CSP, mas não encontrei teste dedicado que exercite o middleware de rate limit: limite, `429`, headers, escopo `/api/` ou cadeia de proxies confiáveis. | Regressões na proteção ativa da rota, especialmente na interpretação de `X-Forwarded-For`, podem passar pelo CI sem detecção. | Adicionar testes ASGI isolados com relógio controlável e casos para IP direto, proxy confiável/não confiável, limite excedido e rotas fora de `/api/`. |
+| NX-005 | Média | Testes / segurança | `tests/test_rate_limit.py`; `app/core/rate_limit.py:63-106` | **Resolvido:** testes ASGI cobrem token bucket, resposta `429`, cabeçalhos, escopo `/api/` e a cadeia de proxies confiáveis. | Regressões nos controles exercitados agora falham no teste dedicado. | Implementado; 3 testes focados passaram. |
 
 ## 3. Detalhamento dos achados Críticos e Altos
 
-Não foram confirmados achados Críticos. NX-001 era o achado Alto da auditoria inicial; sua resolução foi iniciada depois, mas não foi verificada por testes nesta sessão.
+Não foram confirmados achados Críticos. NX-001 foi o achado Alto da auditoria inicial e está resolvido, com cobertura de serviço e PostgreSQL. Não há outros achados Altos ou Críticos.
 
 ### NX-001 — registro inválido bloqueia a página de coleta
 
@@ -66,14 +66,21 @@ Comandos foram executados no ambiente `.venv` disponível no workspace, em 2026-
 | `./.venv/bin/python -m pytest -q` | Não concluiu dentro de aproximadamente 60 segundos e foi interrompido manualmente (exit 130), sem produzir resumo. Portanto, nenhum resultado global de testes pode ser declarado. |
 | `./.venv/bin/python -m pytest -q --ignore=tests/test_persistence_postgresql.py` | Também permaneceu sem saída por aproximadamente 60 segundos e foi interrompido (exit 130). |
 | `./.venv/bin/python -m pytest -q tests/test_api_route.py` | Permaneceu sem saída por 30 segundos e foi interrompido (exit 130). Falha/causa não determinada. |
+| Suíte completa fora do sandbox (`pytest.main(["-q"])`, `NEXUS_TEST_DATABASE_URL` apontada ao banco local) | Passou: 118 testes. O fixture criou e removeu schemas aleatórios isolados. |
+| Suíte completa após NX-005, fora do sandbox, com o mesmo fixture isolado | Passou: 121 testes. |
+| `pytest -q tests/test_rate_limit.py` | Passou: 3 testes focados. |
+| `pytest -q tests/test_persistence_postgresql.py::test_checkpoint_persiste_validos_e_rejeicoes_na_mesma_transacao` fora do sandbox | Passou: 1 teste. |
 | `./.venv/bin/python -m pip check` | Passou: `No broken requirements found.` |
 | `./.venv/bin/python -m pip_audit` | Não executado: módulo `pip_audit` não está instalado (`No module named pip_audit`). |
 | `./.venv/bin/ruff check .` | Não executado: `ruff` não está instalado no `.venv`. |
 | `./.venv/bin/flake8 .` | Não executado: `flake8` não está instalado no `.venv`. |
 | `./.venv/bin/mypy app` | Não executado: `mypy` não está instalado no `.venv`; também não há configuração de mypy/ruff/flake8 identificada nos arquivos do repositório. |
 | `./.venv/bin/python -m alembic check` | Não concluiu: conexão PostgreSQL falhou com `psycopg2.OperationalError`. Sem banco não foi possível comparar schema vivo, models e migrations. |
+| `./.venv/bin/python -m alembic check` fora do sandbox | Passou: `No new upgrade operations detected.` |
 | `node --check frontend/app.js && node --check frontend/api.js && node --check frontend/prazo.js && node --check frontend/theme.js` | Passou (exit 0). O CI usa `--input-type=module` para os módulos ES; o comando acima também verificou a sintaxe dos quatro arquivos no Node local. |
 | `git ls-files .env .env.example` | Apenas `.env.example` está versionado; `.env` está ignorado pelo Git. O conteúdo de `.env` não foi lido. |
+| `EXPLAIN (ANALYZE, BUFFERS)` nas consultas de UF/prazo, ordenação e ILIKE | Banco consultado: 2.619 linhas; scans sequenciais. Tempo observado: 1,2–1,8 ms para filtros/ordenação e 10,9 ms para `ILIKE '%material%'`, sem resultados vigentes para esses filtros. |
+| Consulta única ao PNCP com `tamanhoPagina=500`, timeout de 15s | Inconclusiva: terminou em `ReadTimeout`. Não prova rejeição do parâmetro nem sucesso; por isso não foi alterado o tamanho de página. |
 
 O workflow `.github/workflows/tests.yml:1-72` executa Python 3.10 e 3.14 com PostgreSQL 16, instala `requirements-test.txt`, roda `pip check`, auditoria com `pip-audit`, Pytest e checagem de sintaxe JS. Não há etapa de lint, type check ou `alembic check` independente; os testes PostgreSQL chamam `command.check` dentro de cada fixture (`tests/test_persistence_postgresql.py:17-46`). O ambiente local não permitiu confirmar execução bem-sucedida do workflow.
 
@@ -108,7 +115,7 @@ As dependências listadas nos dois requirements estão fixadas por versão e `pi
 ### Banco e migrations
 
 - A unicidade de `numero_controle_pncp` está no model e na migration inicial. O conflito do UPSERT usa essa chave (`app/database/models.py:20-22`; `alembic/versions/0001_initial_persistence.py`, tabela `licitacoes`; `app/repositories/licitacao_repository.py:197-213`).
-- Models e migration inicial aparentam corresponder nos campos, tipos, chaves e constraints lidos. `alembic check` não pôde verificar o banco/schema efetivo porque não havia conexão PostgreSQL; portanto a comparação viva permanece não verificada.
+- Models e migration inicial aparentam corresponder nos campos, tipos, chaves e constraints lidos. O `alembic check` executado fora do sandbox no banco local concluiu sem operações pendentes.
 - Filtros reais: data de encerramento, UF opcional, prazo máximo e texto com `icontains`; ordenação por prazo e número; paginação `OFFSET/LIMIT` (`app/repositories/licitacao_repository.py:366-398`). A ausência de índices é NX-003. A query não usa SQL montado por concatenação; `icontains(..., autoescape=True)` trata curingas de busca (`app/repositories/licitacao_repository.py:382-386`).
 - Existem constraints de status e contagens não negativas em `SyncExecucao` (`app/database/models.py:57-62` e migration). Não observei constraint para UF válida, sinal/precisão do valor estimado ou coerência temporal; não classifico isso como bug confirmado porque os dados são validados parcialmente no parser e as regras de domínio não foram especificadas.
 
@@ -117,34 +124,33 @@ As dependências listadas nos dois requirements estão fixadas por versão e `pi
 - `/api/licitacoes` valida página, tamanho, prazo e tamanho do termo com `Query`, normaliza UF/termo e valida UF contra a lista oficial (`app/main.py:45-60`). SQL injection não foi identificada: filtros são expressões SQLAlchemy parametrizadas (`app/repositories/licitacao_repository.py:372-398`).
 - Erros de consulta retornam mensagem genérica e registram apenas o tipo da exceção (`app/main.py:77-84`). Não encontrei exposição da mensagem/DSN nessa rota.
 - CSP, `nosniff`, frame denial, referrer policy e permissions policy são aplicados (`app/main.py:16-42`). Rate limit está registrado como middleware e restringido ao caminho `/api/` (`app/main.py:13-14`; `app/core/rate_limit.py:63-106`); portanto está aplicado à rota atual. O estado é local ao processo e essa limitação está documentada (`app/core/rate_limit.py:1`; `README.md:420-434`).
-- `NEXUS_TRUSTED_PROXY_CIDRS` é uma lista explícita de redes confiáveis; o cabeçalho XFF só é considerado quando o peer está numa dessas redes (`app/core/rate_limit.py:11-16,39-61`). Não confirmei spoofing para peer não confiável. Falta teste dedicado, NX-005.
+- `NEXUS_TRUSTED_PROXY_CIDRS` é uma lista explícita de redes confiáveis; o cabeçalho XFF só é considerado quando o peer está numa dessas redes (`app/core/rate_limit.py:11-16,39-61`). Os testes NX-005 cobrem essa confiança e o peer direto.
+- O middleware de rate limit agora tem cobertura dedicada em `tests/test_rate_limit.py`, incluindo peers diretos, proxy confiável, limite estourado e rota fora de `/api/` (NX-005 resolvido).
 - Não encontrei `innerHTML`, `document.write` ou `eval` no frontend. A função `h()` cria elementos e acrescenta textos como nós (`frontend/app.js:8`); conteúdo retornado pela API não é interpretado como HTML. Links externos são limitados a `http(s)` e abertos com `noopener noreferrer` (`frontend/api.js:8,25`; `frontend/app.js:34`).
 - A busca aborta requisição anterior e aplica timeout de 15s (`frontend/app.js:14-21`; `frontend/api.js:28-63`). Erros HTTP, formato, timeout e rede são convertidos em mensagens genéricas.
 - Autenticação e autorização não estão implementadas, conforme pendência documentada (`README.md:724-737`); registrar como requisito futuro para contexto multiusuário, não como bug atual.
 
 ### Testes, CI e qualidade
 
-- Testes existentes cobrem parser/validação, paginação, retry, CLI, API e persistência PostgreSQL; o inventário foi lido. Não há teste de concorrência real do advisory lock ou teste dedicado do rate limiter. A retomada/checkpoint tem cobertura no arquivo de persistência, mas não foi executada nesta sessão devido ao teste bloqueado e ausência de PostgreSQL acessível.
-- A suíte local ficou sem saída mesmo com persistência excluída e também no arquivo da API. A causa não foi determinada; fica como “a verificar”, não como falha funcional confirmada.
+- Testes existentes cobrem parser/validação, paginação, retry, CLI, API, rate limiter e persistência PostgreSQL. Não há teste de concorrência real do advisory lock. A suíte completa passou (118 testes) fora do sandbox; o teste PostgreSQL de NX-001 passou no schema isolado.
+- A suíte sem acesso de rede ao sandbox ficou sem saída; fora dele os testes terminaram normalmente. Isso indica que a execução anterior estava limitada pelo sandbox, não que a suíte em si tenha falhado.
 - CI inclui PostgreSQL 16 e matriz Python 3.10/3.14, `pip check`, pip-audit, Pytest e sintaxe JS (`.github/workflows/tests.yml`). Não inclui lint, mypy ou verificação Alembic isolada.
 - Não encontrei funções ou classes de implementação duplicadas que justifiquem um achado. `app/core/logger.py` existe, mas a API usa `logging` diretamente e não observei uso do módulo no inventário de imports; é um indício de código morto de baixa prioridade, não incluído como defeito funcional.
 
 ## 6. Limitações da auditoria
 
-- Não houve conexão a PostgreSQL local, então schema efetivamente implantado, `alembic check`, planos de execução, concorrência e comportamento transacional não puderam ser verificados em runtime.
-- Pytest não terminou no ambiente local. Os resultados dos testes são inconclusivos; não afirmo que passaram ou falharam.
+- O PostgreSQL local e o schema implantado foram acessíveis fora do sandbox. A verificação Alembic passou; EXPLAIN foi medido no volume atualmente disponível, sem representar carga de produção futura.
 - `pip-audit`, Ruff, Flake8 e mypy não estavam instalados. A auditoria de vulnerabilidades das versões fixadas está pendente.
-- Não foi feita chamada à API real do PNCP; comportamento e formato atuais da fonte não foram conferidos ao vivo.
+- Uma chamada ao PNCP com `tamanhoPagina=500` excedeu o timeout de 15 segundos; a aceitação do parâmetro e o formato ao vivo permanecem não verificados nesta execução.
 - Não foram executados testes de carga, fuzzing de JSON, análise de acessibilidade ou análise visual de assets binários.
 - Páginas do PNCP podem mudar entre execuções; a extensão prática das lacunas depende da estabilidade e semântica da paginação externa.
 
 ## 7. Plano de correção priorizado
 
-1. **PR 1 — política para registros inválidos:** decidir entre quarentena com progresso parcial auditável e parada manual sem retomada automática; implementar a política e testes de retomada/falha.
-2. **PR 2 — reconciliação de paginação:** documentar garantia de consistência desejada; implementar cursor/snapshot se suportado, ou releitura sobreposta/completa com deduplicação e métricas de divergência.
-3. **PR 3 — medição e índices:** carregar volume representativo, capturar `EXPLAIN ANALYZE`, criar migration apenas para índices comprovados (UF/prazo e trigram para busca, se extensão disponível) e comparar latência.
-4. **PR 4 — correção HTML:** envolver a declaração de favicon de 32 px em `<link>` e adicionar checagem automatizada de markup.
-5. **PR 5 — testes do rate limiter:** cobrir respostas permitidas/bloqueadas, cabeçalhos, confiança em proxy e isolamento de rotas; usar relógio controlável para não depender de espera real.
-6. **PR 6 — verificações locais reproduzíveis:** garantir que Pytest termina sem banco (integrações devem pular claramente sem URL), diagnosticar o bloqueio observado e documentar um comando de smoke test. Executar `pip-audit` e `alembic check` em CI com PostgreSQL, se a duração permitir.
-7. **PR 7 — observabilidade de coleta:** trocar `print` por logging estruturado com UF, execução, página, duração, retries, registros válidos/inválidos e estado final, sem payloads nem credenciais.
+1. **NX-001 resolvido (PR #23):** quarentena sanitizada e checkpoint atômico, cobertos por testes PostgreSQL.
+2. **NX-002 em aberto por limitação da fonte:** manter a limitação documentada; reavaliar se PNCP fornecer cursor/snapshot ou estratégia de reconciliação que caiba no prazo operacional.
+3. **NX-003 sem correção agora:** reavaliar índices quando volume e latência crescerem; os planos medidos no banco atual não justificam migration.
+4. **NX-005 resolvido:** testes ASGI do rate limiter adicionados.
+5. **NX-004 — próximo PR:** corrigir a declaração de favicon e incluir validação HTML.
+6. **Qualidade operacional:** manter o teste completo e o `alembic check` na CI; executar `pip-audit` quando a ferramenta estiver disponível e adicionar logs estruturados para coleta.
 
