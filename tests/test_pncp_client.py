@@ -44,6 +44,26 @@ def test_buscar_pagina_envia_timeout_e_retorna_json(monkeypatch):
     ]
 
 
+def test_parametros_consulta_define_tamanho_de_pagina_validado():
+    """Usa o tamanho de página maior confirmado no endpoint PNCP.
+
+    Returns:
+        None.
+    """
+    parametros = client.parametros_consulta(
+        "RJ",
+        agora=datetime(2026, 12, 4, 12, 0),
+    )
+
+    assert parametros == {
+        "dataInicial": "20261204",
+        "dataFinal": "20261211",
+        "codigoModalidadeContratacao": 6,
+        "tamanhoPagina": 50,
+        "uf": "RJ",
+    }
+
+
 def test_buscar_pagina_nao_repete_erro_http_nao_temporario(monkeypatch):
     chamadas = []
     sleeps = []

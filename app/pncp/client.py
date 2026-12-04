@@ -17,6 +17,7 @@ from app.pncp.parser import (
 URL_PNCP = "https://pncp.gov.br/api/consulta/v1/contratacoes/proposta"
 
 INTERVALO_ENTRE_PAGINAS = 2.5
+TAMANHO_PAGINA_CONSULTA = 50
 MAX_TENTATIVAS = 5
 MAX_ESPERA_RETRY_AFTER = 60
 MAX_PAGINAS_CONSULTA = 110
@@ -56,6 +57,7 @@ def parametros_consulta(
         "dataInicial": hoje.strftime("%Y%m%d"),
         "dataFinal": (hoje + timedelta(days=7)).strftime("%Y%m%d"),
         "codigoModalidadeContratacao": 6,
+        "tamanhoPagina": TAMANHO_PAGINA_CONSULTA,
         "uf": estado,
     }
 
