@@ -235,9 +235,10 @@ O cliente implementa uma política de retentativas controladas.
 | Tentativas | Até 5 por página, incluindo a requisição inicial |
 | Backoff exponencial | 2, 4, 8 e 16 segundos |
 | `Retry-After` | Aceita segundos inteiros ou data HTTP |
-| Intervalo entre páginas | 1 segundo |
+| Tamanho de página | 50 registros, confirmado por chamada ao endpoint |
+| Intervalo entre páginas | 2,5 segundos |
 | Timeout de requisição | Configurado no cliente HTTP |
-| Prazo total configurado | 300 segundos por execução |
+| Prazo total configurado | 300 segundos por UF |
 | Status transitórios | 408, 429, 500, 502, 503 e 504 |
 | Falhas permanentes | Outros status HTTP e erros TLS não são repetidos |
 
@@ -246,6 +247,13 @@ Quando o PNCP informa um `Retry-After` superior a 60 segundos, a execução falh
 O cliente também diferencia erros transitórios de falhas permanentes, evitando repetir requisições que não devem ser recuperadas por retry.
 
 **Limitação técnica:** o timeout de leitura do Requests limita o período de inatividade da conexão, não necessariamente o tempo absoluto de download. Uma resposta que continue transmitindo dados pode ultrapassar o prazo total configurado.
+
+O teste ao vivo comparando o tamanho padrão com 50 registros está em
+[`docs/evidencias-tamanho-pagina-pncp.json`](docs/evidencias-tamanho-pagina-pncp.json).
+Na amostra de AC, o total reportado permaneceu 72, enquanto as páginas caíram
+de 8 para 2. Uma página de 50 demorou 20,959 s e a padrão de 10 demorou
+26,142 s; como cada caso foi consultado uma vez e em sequência, isso é evidência
+de redução de páginas, não uma estimativa estatística de latência.
 
 ---
 
